@@ -1,0 +1,576 @@
+openapi: 3.1.0
+info:
+  title: ReceiptVault API
+  version: 0.1.0
+  description: |
+    Receipt capture and archive API for a single household. Every route requires a
+    Cognito access token. The household is resolved from the caller's user row and
+    is never accepted from the client.
+
+    Money is always integer cents in the receipt's own ISO 4217 currency.
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: https://api.receiptvault.martykokes.com
+    description: Placeholder; the real URL is the API Gateway endpoint from `terraform output`.
+security:
+  - cognito: []
+tags:
+  - name: uploads
+    description: Presigned URLs for uploading receipt photos straight to S3
+  - name: receipts
+    description: Capture, review, search, and edit receipts
+  - name: me
+    description: The signed-in user and their household
+
+paths:
+  /uploads:
+    post:
+      tags: [uploads]
+      operationId: createUploads
+      summary: Get presigned S3 PUT URLs for a receipt's pages
+      description: |
+        Returns one presigned PUT URL per page. Each URL is signed for
+        `Content-Type: image/jpeg` and the exact `Content-Length` given, so the
+        client must send those headers unchanged. URLs expire after 15 minutes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UploadRequest"
+      responses:
+        "200":
+          description: Upload URLs, one per page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /receipts:
+    post:
+      tags: [receipts]
+      operationId: createReceipt
+      summary: Register uploaded pages and start extraction
+      description: |
+        Saves the receipt as `processing`, starts the extraction worker
+        asynchronously, and returns immediately. Poll `GET /receipts/{id}` until
+        the status leaves `processing`.
+
+        Idempotent on `id`: if the receipt already exists and is `processing`,
+        `needs_review`, or `confirmed`, it is returned unchanged with `200`. If it
+        is `failed`, extraction is retried and `202` is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateReceiptRequest"
+      responses:
+        "200":
+          description: Receipt already exists; returned unchanged
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Receipt"
+        "202":
+          description: Extraction started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Receipt"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          description: One or more page images are missing from S3
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    get:
+      tags: [receipts]
+      operationId: searchReceipts
+      summary: Search receipts
+      description: |
+        Sorted newest first by receipt date, falling back to capture date when the
+        receipt date is unknown. Amount filters apply only within `currency`.
+      parameters:
+        - name: vendor
+          in: query
+          description: Case-insensitive partial match on the store name
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+        - name: from
+          in: query
+          description: Earliest receipt date, inclusive
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          description: Latest receipt date, inclusive
+          schema:
+            type: string
+            format: date
+        - name: minTotal
+          in: query
+          description: Minimum total in cents, inclusive
+          schema:
+            type: integer
+            minimum: 0
+        - name: maxTotal
+          in: query
+          description: Maximum total in cents, inclusive
+          schema:
+            type: integer
+            minimum: 0
+        - name: currency
+          in: query
+          description: Currency for amount filters; defaults to USD when minTotal or maxTotal is set
+          schema:
+            $ref: "#/components/schemas/Currency"
+        - name: status
+          in: query
+          description: Filter by one or more statuses (repeat the parameter)
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              $ref: "#/components/schemas/ReceiptStatus"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+        - name: cursor
+          in: query
+          description: Opaque value from a previous response's `nextCursor`
+          schema:
+            type: string
+      responses:
+        "200":
+          description: A page of matching receipts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReceiptPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /receipts/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ReceiptId"
+    get:
+      tags: [receipts]
+      operationId: getReceipt
+      summary: Get a receipt with its line items and page images
+      responses:
+        "200":
+          description: The receipt
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReceiptDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [receipts]
+      operationId: updateReceipt
+      summary: Edit a receipt, or confirm it
+      description: |
+        Only fields present in the body change. `lineItems`, when present,
+        replaces the whole list. Set `status: confirmed` to confirm a receipt
+        from review. Receipts that are `processing` cannot be edited.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateReceiptRequest"
+      responses:
+        "200":
+          description: The updated receipt
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReceiptDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+    delete:
+      tags: [receipts]
+      operationId: deleteReceipt
+      summary: Delete a receipt and its images
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /me:
+    get:
+      tags: [me]
+      operationId: getMe
+      summary: Current user and household
+      responses:
+        "200":
+          description: The signed-in user
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Signed in, but not a member of a household
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+components:
+  securitySchemes:
+    cognito:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Cognito access token, checked by the API Gateway JWT authorizer
+
+  parameters:
+    ReceiptId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: The request is malformed or fails validation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Missing or invalid access token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: No such receipt in the caller's household
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: The receipt's current state doesn't allow this request
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    ReceiptStatus:
+      type: string
+      enum: [processing, needs_review, confirmed, failed]
+
+    Currency:
+      type: string
+      pattern: "^[A-Z]{3}$"
+      description: ISO 4217 code
+      examples: [USD]
+
+    UploadRequest:
+      type: object
+      additionalProperties: false
+      required: [receiptId, pages]
+      properties:
+        receiptId:
+          type: string
+          format: uuid
+          description: Generated on the phone when the receipt was captured
+        pages:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            type: object
+            additionalProperties: false
+            required: [page, sizeBytes]
+            properties:
+              page:
+                type: integer
+                minimum: 1
+                maximum: 10
+              sizeBytes:
+                type: integer
+                minimum: 1
+                maximum: 10485760
+
+    UploadResponse:
+      type: object
+      required: [uploads]
+      properties:
+        uploads:
+          type: array
+          items:
+            type: object
+            required: [page, url, expiresAt]
+            properties:
+              page:
+                type: integer
+              url:
+                type: string
+                format: uri
+              expiresAt:
+                type: string
+                format: date-time
+
+    CreateReceiptRequest:
+      type: object
+      additionalProperties: false
+      required: [id, pageCount, capturedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        pageCount:
+          type: integer
+          minimum: 1
+          maximum: 10
+          description: Pages 1..pageCount must already be uploaded
+        capturedAt:
+          type: string
+          format: date-time
+          description: When the first photo was taken on the phone
+
+    Receipt:
+      type: object
+      required:
+        - id
+        - status
+        - pageCount
+        - vendor
+        - receiptDate
+        - subtotalCents
+        - taxCents
+        - totalCents
+        - currency
+        - uploadedBy
+        - capturedAt
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          $ref: "#/components/schemas/ReceiptStatus"
+        pageCount:
+          type: integer
+        vendor:
+          type: [string, "null"]
+        receiptDate:
+          type: [string, "null"]
+          format: date
+        subtotalCents:
+          type: [integer, "null"]
+        taxCents:
+          type: [integer, "null"]
+        totalCents:
+          type: [integer, "null"]
+        currency:
+          $ref: "#/components/schemas/Currency"
+        uploadedBy:
+          type: string
+          format: uuid
+        capturedAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    ReceiptPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Receipt"
+        nextCursor:
+          type: [string, "null"]
+          description: Pass as `cursor` to get the next page; null on the last page
+
+    ReceiptDetail:
+      allOf:
+        - $ref: "#/components/schemas/Receipt"
+        - type: object
+          required: [lineItems, images, ocrConfidence, possibleDuplicates]
+          properties:
+            lineItems:
+              type: array
+              items:
+                $ref: "#/components/schemas/LineItem"
+            images:
+              type: array
+              description: One per page, in order, top of the receipt first
+              items:
+                type: object
+                required: [page, url, expiresAt]
+                properties:
+                  page:
+                    type: integer
+                  url:
+                    type: string
+                    format: uri
+                    description: Short-lived presigned GET URL
+                  expiresAt:
+                    type: string
+                    format: date-time
+            ocrConfidence:
+              $ref: "#/components/schemas/OcrConfidence"
+            possibleDuplicates:
+              type: array
+              description: Other receipts with the same vendor, date, total, and currency
+              items:
+                $ref: "#/components/schemas/Receipt"
+
+    OcrConfidence:
+      type: [object, "null"]
+      description: |
+        Textract confidence (0-100) per extracted field, used to highlight fields
+        for review. Null until extraction has run.
+      properties:
+        vendor:
+          type: number
+        receiptDate:
+          type: number
+        subtotalCents:
+          type: number
+        taxCents:
+          type: number
+        totalCents:
+          type: number
+        currency:
+          type: number
+        lineItems:
+          type: array
+          description: Lowest field confidence for each line item, by position
+          items:
+            type: number
+
+    LineItem:
+      type: object
+      required: [description, quantity, unitPriceCents, amountCents]
+      properties:
+        description:
+          type: [string, "null"]
+        quantity:
+          type: [number, "null"]
+          description: Up to 3 decimal places
+        unitPriceCents:
+          type: [integer, "null"]
+        amountCents:
+          type: [integer, "null"]
+
+    UpdateReceiptRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        vendor:
+          type: [string, "null"]
+          maxLength: 200
+        receiptDate:
+          type: [string, "null"]
+          format: date
+        subtotalCents:
+          type: [integer, "null"]
+        taxCents:
+          type: [integer, "null"]
+        totalCents:
+          type: [integer, "null"]
+        currency:
+          $ref: "#/components/schemas/Currency"
+        lineItems:
+          type: array
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/LineItem"
+        status:
+          type: string
+          enum: [confirmed]
+
+    Me:
+      type: object
+      required: [user, household]
+      properties:
+        user:
+          type: object
+          required: [id, email, displayName]
+          properties:
+            id:
+              type: string
+              format: uuid
+            email:
+              type: string
+              format: email
+            displayName:
+              type: [string, "null"]
+        household:
+          type: object
+          required: [id, name]
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              examples: [validation_failed]
+            message:
+              type: string
