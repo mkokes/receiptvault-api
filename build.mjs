@@ -26,7 +26,8 @@ await Promise.all(
       target: "node24",
       format: "esm",
       minify: true,
-      sourcemap: "inline",
+      // Separate .map file, read only when NODE_OPTIONS=--enable-source-maps is set.
+      sourcemap: true,
       // Lets bundled CommonJS dependencies call require() inside an ES module.
       banner: {
         js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",

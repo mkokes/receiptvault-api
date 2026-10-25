@@ -1,6 +1,7 @@
 // Thin wrapper around the RDS Data API. Aurora pauses at 0 ACU when idle, so the
 // first call after a pause fails with DatabaseResumingException; retry until it wakes.
 import {
+  BatchExecuteStatementCommand,
   BeginTransactionCommand,
   CommitTransactionCommand,
   DatabaseResumingException,
@@ -38,7 +39,7 @@ export class Db {
   ) {}
 
   /** Runs one statement and returns its rows as plain objects keyed by column name. */
-  async query<T extends Row = Row>(
+  async query<T extends object = Row>(
     sql: string,
     parameters: SqlParameter[] = [],
     transactionId?: string,
@@ -57,6 +58,23 @@ export class Db {
       ),
     );
     return result.formattedRecords ? (JSON.parse(result.formattedRecords) as T[]) : [];
+  }
+
+  /** Runs one statement once per parameter set, e.g. a multi-row insert. */
+  async batch(sql: string, parameterSets: SqlParameter[][], transactionId?: string): Promise<void> {
+    if (parameterSets.length === 0) return;
+    await this.withResumeRetry(() =>
+      this.client.send(
+        new BatchExecuteStatementCommand({
+          resourceArn: this.config.clusterArn,
+          secretArn: this.config.secretArn,
+          database: this.config.database,
+          sql,
+          parameterSets,
+          transactionId,
+        }),
+      ),
+    );
   }
 
   /** Runs fn inside a transaction, committing on success and rolling back on error. */
@@ -119,6 +137,10 @@ export const param = {
       : { name, value: { stringValue: value }, typeHint: "UUID" },
   int: (name: string, value: number | null): SqlParameter =>
     value === null ? { name, value: { isNull: true } } : { name, value: { longValue: value } },
+  decimal: (name: string, value: number | null): SqlParameter =>
+    value === null
+      ? { name, value: { isNull: true } }
+      : { name, value: { stringValue: String(value) }, typeHint: "DECIMAL" },
   date: (name: string, value: string | null): SqlParameter =>
     value === null
       ? { name, value: { isNull: true } }

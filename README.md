@@ -12,6 +12,19 @@ src/handlers/       one file per Lambda; each builds to dist/<name>/index.mjs
 src/lib/            shared code (Data API wrapper, ...)
 ```
 
+## Lambdas
+
+| Handler | Trigger | Environment | IAM needs |
+| --- | --- | --- | --- |
+| `api` | HTTP API, all routes (JWT authorizer) | `DB_*`, `RECEIPTS_BUCKET`, `WORKER_FUNCTION_NAME`, `USER_POOL_ID`, `ALLOWED_EMAILS` | Data API + secret; S3 Get/Put/Delete on `receipts/*` (HeadObject uses GetObject); `lambda:InvokeFunction` on worker; `cognito-idp:AdminGetUser` |
+| `worker` | Async invoke from `api`, `{ receiptId }`; 60 s timeout, 0 retries | `DB_*`, `RECEIPTS_BUCKET` | Data API + secret; `textract:AnalyzeExpense`; S3 Get on `receipts/*` (Textract reads the image as the caller) |
+| `retention` | EventBridge Scheduler, nightly | `DB_*`, `RECEIPTS_BUCKET` | Data API + secret; S3 Delete on `receipts/*` |
+| `preSignUp` | Cognito pre-sign-up trigger | `ALLOWED_EMAILS` | `cognito-idp:ListUsers`, `AdminCreateUser`, `AdminLinkProviderForUser` |
+
+`DB_*` is `DB_CLUSTER_ARN`, `DB_SECRET_ARN`, and optionally `DB_NAME` (default `receiptvault`). `ALLOWED_EMAILS` is a comma-separated list. Set `NODE_OPTIONS=--enable-source-maps` for readable stack traces. Runtime: `nodejs24.x`, handler `index.handler`.
+
+Users are created on their first API call in the single household seeded by migration 002.
+
 ## Commands
 
 ```sh
