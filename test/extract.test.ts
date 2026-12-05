@@ -2,6 +2,7 @@ import type { AnalyzeExpenseResponse, ExpenseField } from "@aws-sdk/client-textr
 import { describe, expect, it } from "vitest";
 import {
   mergePages,
+  minorUnitDigits,
   parseMoneyCents,
   parsePage,
   parseQuantity,
@@ -47,6 +48,37 @@ describe("parseMoneyCents", () => {
   it.each(["", "N/A", "$", "12345678901.00"])("rejects %j", (text) =>
     expect(parseMoneyCents(text)).toBeNull(),
   );
+
+  it.each([
+    ["¥1,250", "JPY", 1250],
+    ["1250", "JPY", 1250],
+    ["-¥500", "JPY", -500],
+    ["1250.00", "JPY", 1250],
+    ["₩15,000", "KRW", 15000],
+    ["₩1,234,567", "KRW", 1234567],
+  ])("%s (%s) → %d", (text, currency, minorUnits) =>
+    expect(parseMoneyCents(text, currency)).toBe(minorUnits),
+  );
+
+  it("uses the currency's minor-unit digits", () => {
+    expect(parseMoneyCents("1.234", "KWD")).toBe(1234);
+    expect(parseMoneyCents("1,234", "KWD")).toBe(1234);
+  });
+});
+
+describe("minorUnitDigits", () => {
+  it.each([
+    ["USD", 2],
+    ["EUR", 2],
+    ["JPY", 0],
+    ["KRW", 0],
+  ])("%s has %d minor-unit digits", (currency, digits) =>
+    expect(minorUnitDigits(currency)).toBe(digits),
+  );
+
+  it("falls back to 2 for an invalid currency", () => {
+    expect(minorUnitDigits("not-a-currency")).toBe(2);
+  });
 });
 
 describe("parseReceiptDate", () => {
@@ -122,6 +154,56 @@ describe("parsePage", () => {
   it("falls back to AMOUNT_PAID when there is no TOTAL", () => {
     const page = parsePage({ ExpenseDocuments: [{ SummaryFields: [field("AMOUNT_PAID", "9.99")] }] });
     expect(page.totalCents?.value).toBe(999);
+  });
+
+  it("parses JPY summary and line-item amounts regardless of summary field order", () => {
+    const page = parsePage({
+      ExpenseDocuments: [
+        {
+          SummaryFields: [
+            field("TOTAL", "¥1,250"),
+            field("TAX", "¥100"),
+            field("SUBTOTAL", "¥1,150"),
+            field("CURRENCY", "JPY", 99, "JPY"),
+          ],
+          LineItemGroups: [
+            {
+              LineItems: [
+                {
+                  LineItemExpenseFields: [
+                    field("ITEM", "RICE"),
+                    field("PRICE", "¥1,000"),
+                    field("UNIT_PRICE", "¥500"),
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(page.subtotalCents?.value).toBe(1150);
+    expect(page.taxCents?.value).toBe(100);
+    expect(page.totalCents?.value).toBe(1250);
+    expect(page.currency?.value).toBe("JPY");
+    expect(page.lineItems[0]).toMatchObject({ amountCents: 1000, unitPriceCents: 500 });
+  });
+
+  it("uses two minor-unit digits for EUR", () => {
+    const page = parsePage({
+      ExpenseDocuments: [
+        {
+          SummaryFields: [
+            field("CURRENCY", "EUR", 99, "EUR"),
+            field("SUBTOTAL", "12,50 €"),
+            field("TOTAL", "15,00 €"),
+          ],
+        },
+      ],
+    });
+    expect(page.subtotalCents?.value).toBe(1250);
+    expect(page.totalCents?.value).toBe(1500);
   });
 
   it("handles an empty response", () => {

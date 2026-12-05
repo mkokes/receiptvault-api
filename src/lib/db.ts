@@ -10,6 +10,7 @@ import {
   RollbackTransactionCommand,
   type SqlParameter,
 } from "@aws-sdk/client-rds-data";
+import { HttpError } from "./http.ts";
 
 export interface DbConfig {
   clusterArn: string;
@@ -20,7 +21,12 @@ export interface DbConfig {
 export type Row = Record<string, unknown>;
 
 const RESUME_RETRY_DELAY_MS = 2_000;
-const RESUME_MAX_WAIT_MS = 45_000;
+const MAX_RESUME_WAIT_MS = 25_000;
+
+export interface DbOptions {
+  maxResumeWaitMs?: number;
+  retryDelayMs?: number;
+}
 
 export function dbConfigFromEnv(env: NodeJS.ProcessEnv = process.env): DbConfig {
   const clusterArn = env.DB_CLUSTER_ARN;
@@ -36,7 +42,16 @@ export class Db {
   constructor(
     private readonly config: DbConfig,
     private readonly client = new RDSDataClient({}),
-  ) {}
+    options: DbOptions = {},
+  ) {
+    this.maxResumeWaitMs = clamp(options.maxResumeWaitMs ?? MAX_RESUME_WAIT_MS, MAX_RESUME_WAIT_MS);
+    this.retryDelayMs = Number.isFinite(options.retryDelayMs)
+      ? Math.max(0, options.retryDelayMs!)
+      : RESUME_RETRY_DELAY_MS;
+  }
+
+  private readonly maxResumeWaitMs: number;
+  private readonly retryDelayMs: number;
 
   /** Runs one statement and returns its rows as plain objects keyed by column name. */
   async query<T extends object = Row>(
@@ -115,16 +130,31 @@ export class Db {
   }
 
   private async withResumeRetry<T>(call: () => Promise<T>): Promise<T> {
-    const deadline = Date.now() + RESUME_MAX_WAIT_MS;
+    const deadline = Date.now() + this.maxResumeWaitMs;
     for (;;) {
       try {
         return await call();
       } catch (err) {
-        if (!(err instanceof DatabaseResumingException) || Date.now() >= deadline) throw err;
-        await new Promise((r) => setTimeout(r, RESUME_RETRY_DELAY_MS));
+        if (!(err instanceof DatabaseResumingException)) throw err;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw databaseResumingError();
+        await new Promise((r) => setTimeout(r, Math.min(this.retryDelayMs, remaining)));
+        if (Date.now() >= deadline) throw databaseResumingError();
       }
     }
   }
+}
+
+function clamp(value: number, maximum: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(value, maximum)) : maximum;
+}
+
+function databaseResumingError(): HttpError {
+  return new HttpError(
+    503,
+    "database_resuming",
+    "The database is waking up. Please try again in a few seconds.",
+  );
 }
 
 /** Helpers for building typed Data API parameters. */
