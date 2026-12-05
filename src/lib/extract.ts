@@ -64,11 +64,25 @@ export function parsePage(response: AnalyzeExpenseResponse): PageExtraction {
     let amountPaid: Field<number> | undefined;
     let currencyField: Field<string> | undefined;
 
+    // Resolve document currency before parsing amounts so field order does not
+    // affect the units. A currency attached to an individual amount still wins.
+    for (const field of doc.SummaryFields ?? []) {
+      const code = field.Currency?.Code;
+      if (code && /^[A-Z]{3}$/.test(code)) {
+        currencyField = better(currencyField, {
+          value: code,
+          confidence: field.Currency?.Confidence ?? 0,
+        });
+      }
+    }
+    const docCurrency = currencyField?.value ?? DEFAULT_CURRENCY;
+
     for (const field of doc.SummaryFields ?? []) {
       const type = field.Type?.Text;
       const text = valueText(field);
       if (!type || !text) continue;
       const confidence = field.ValueDetection?.Confidence ?? 0;
+      const fieldCurrency = field.Currency?.Code ?? docCurrency;
 
       switch (type) {
         case "VENDOR_NAME":
@@ -80,28 +94,21 @@ export function parsePage(response: AnalyzeExpenseResponse): PageExtraction {
           break;
         }
         case "SUBTOTAL":
-          page.subtotalCents = better(page.subtotalCents, money(text, confidence));
+          page.subtotalCents = better(page.subtotalCents, money(text, confidence, fieldCurrency));
           break;
         case "TAX": {
           // Receipts often list several tax lines plus a tax total; the largest is
           // usually the total. Review catches the rest.
-          const tax = money(text, confidence);
+          const tax = money(text, confidence, fieldCurrency);
           if (tax && (!page.taxCents || tax.value > page.taxCents.value)) page.taxCents = tax;
           break;
         }
         case "TOTAL":
-          total = better(total, money(text, confidence));
+          total = better(total, money(text, confidence, fieldCurrency));
           break;
         case "AMOUNT_PAID":
-          amountPaid = better(amountPaid, money(text, confidence));
+          amountPaid = better(amountPaid, money(text, confidence, fieldCurrency));
           break;
-      }
-
-      if (field.Currency?.Code && /^[A-Z]{3}$/.test(field.Currency.Code)) {
-        currencyField = better(currencyField, {
-          value: field.Currency.Code,
-          confidence: field.Currency.Confidence ?? 0,
-        });
       }
     }
 
@@ -110,7 +117,7 @@ export function parsePage(response: AnalyzeExpenseResponse): PageExtraction {
 
     for (const group of doc.LineItemGroups ?? []) {
       for (const item of group.LineItems ?? []) {
-        const parsed = parseLineItem(item.LineItemExpenseFields ?? []);
+        const parsed = parseLineItem(item.LineItemExpenseFields ?? [], docCurrency);
         if (parsed) page.lineItems.push(parsed);
       }
     }
@@ -119,7 +126,7 @@ export function parsePage(response: AnalyzeExpenseResponse): PageExtraction {
   return page;
 }
 
-function parseLineItem(fields: ExpenseField[]): ExtractedLineItem | undefined {
+function parseLineItem(fields: ExpenseField[], fallbackCurrency: string): ExtractedLineItem | undefined {
   const item: ExtractedLineItem = {
     description: null,
     quantity: null,
@@ -138,10 +145,10 @@ function parseLineItem(fields: ExpenseField[]): ExtractedLineItem | undefined {
         item.description = text.replace(/\s+/g, " ");
         break;
       case "PRICE":
-        item.amountCents = parseMoneyCents(text);
+        item.amountCents = parseMoneyCents(text, field.Currency?.Code ?? fallbackCurrency);
         break;
       case "UNIT_PRICE":
-        item.unitPriceCents = parseMoneyCents(text);
+        item.unitPriceCents = parseMoneyCents(text, field.Currency?.Code ?? fallbackCurrency);
         break;
       case "QUANTITY":
         item.quantity = parseQuantity(text);
@@ -227,8 +234,8 @@ function valueText(field: ExpenseField): string | undefined {
   return field.ValueDetection?.Text?.trim() || undefined;
 }
 
-function money(text: string, confidence: number): Field<number> | undefined {
-  const value = parseMoneyCents(text);
+function money(text: string, confidence: number, currency = DEFAULT_CURRENCY): Field<number> | undefined {
+  const value = parseMoneyCents(text, currency);
   return value === null ? undefined : { value, confidence };
 }
 
@@ -237,10 +244,22 @@ function round(n: number | undefined): number | undefined {
 }
 
 /**
- * Parses a printed amount into integer cents without floating point:
+ * Parses a printed amount into integer minor units without floating point:
  * "$1,234.56" → 123456, "12,50 €" → 1250, "(3.00)" or "3.00-" → -300.
  */
-export function parseMoneyCents(text: string): number | null {
+export function minorUnitDigits(currency = DEFAULT_CURRENCY): number {
+  try {
+    return (
+      new Intl.NumberFormat("en-US", { style: "currency", currency }).resolvedOptions()
+        .maximumFractionDigits ?? 2
+    );
+  } catch {
+    return 2;
+  }
+}
+
+export function parseMoneyCents(text: string, currency = DEFAULT_CURRENCY): number | null {
+  const digits = minorUnitDigits(currency);
   const negative = /^\s*\(.*\)\s*$/.test(text) || /-/.test(text);
   const s = text.replace(/[^\d.,]/g, "");
   if (!/\d/.test(s)) return null;
@@ -251,9 +270,13 @@ export function parseMoneyCents(text: string): number | null {
   if (lastDot >= 0 && lastComma >= 0) {
     decimalIndex = Math.max(lastDot, lastComma);
   } else if (lastComma >= 0) {
-    // A lone comma followed by exactly two digits is a decimal comma ("12,50");
-    // otherwise commas are thousands separators ("1,234").
-    if (s.indexOf(",") === lastComma && /^\d{2}$/.test(s.slice(lastComma + 1))) decimalIndex = lastComma;
+    // A lone comma followed by the currency's minor-unit digits is a decimal
+    // comma ("12,50"); otherwise commas are thousands separators ("1,234").
+    if (
+      s.indexOf(",") === lastComma &&
+      digits > 0 &&
+      new RegExp(`^\\d{${digits}}$`).test(s.slice(lastComma + 1))
+    ) decimalIndex = lastComma;
   } else if (lastDot >= 0) {
     // Several dots are thousands separators ("1.234.567"); one dot is a decimal point.
     if (s.indexOf(".") === lastDot) decimalIndex = lastDot;
@@ -263,8 +286,10 @@ export function parseMoneyCents(text: string): number | null {
   const fraction = decimalIndex >= 0 ? s.slice(decimalIndex + 1).replace(/[.,]/g, "") : "";
   if (whole.length > 9) return null; // larger than any receipt, and beyond int4 cents
 
-  const cents = Number(whole || "0") * 100 + Number(fraction.padEnd(2, "0").slice(0, 2));
-  return negative ? -cents : cents;
+  const minorUnits =
+    Number(whole || "0") * 10 ** digits +
+    Number(fraction.padEnd(digits, "0").slice(0, digits) || "0");
+  return negative ? -minorUnits : minorUnits;
 }
 
 export function parseQuantity(text: string): number | null {

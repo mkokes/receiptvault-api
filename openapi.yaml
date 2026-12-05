@@ -130,13 +130,11 @@ paths:
           description: Minimum total in cents, inclusive
           schema:
             type: integer
-            minimum: 0
         - name: maxTotal
           in: query
           description: Maximum total in cents, inclusive
           schema:
             type: integer
-            minimum: 0
         - name: currency
           in: query
           description: Currency for amount filters; defaults to USD when minTotal or maxTotal is set
