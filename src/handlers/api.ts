@@ -242,8 +242,8 @@ const SearchQuery = z
     vendor: z.string().trim().min(1).max(200).optional(),
     from: isoDate.optional(),
     to: isoDate.optional(),
-    minTotal: z.coerce.number().int().min(0).optional(),
-    maxTotal: z.coerce.number().int().min(0).optional(),
+    minTotal: z.coerce.number().pipe(cents).optional(),
+    maxTotal: z.coerce.number().pipe(cents).optional(),
     currency: currency.optional(),
     // HTTP APIs join repeated query parameters with commas.
     status: z
