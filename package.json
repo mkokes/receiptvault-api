@@ -16,16 +16,16 @@
     "check": "npm run typecheck && npm test && npm run lint:openapi"
   },
   "dependencies": {
-    "@aws-sdk/client-cognito-identity-provider": "^3.1178.0",
-    "@aws-sdk/client-lambda": "^3.1178.0",
-    "@aws-sdk/client-rds-data": "^3.1178.0",
-    "@aws-sdk/client-s3": "^3.1178.0",
-    "@aws-sdk/client-textract": "^3.1178.0",
-    "@aws-sdk/s3-request-presigner": "^3.1178.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.1184.0",
+    "@aws-sdk/client-lambda": "^3.1184.0",
+    "@aws-sdk/client-rds-data": "^3.1184.0",
+    "@aws-sdk/client-s3": "^3.1184.0",
+    "@aws-sdk/client-textract": "^3.1184.0",
+    "@aws-sdk/s3-request-presigner": "^3.1184.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@redocly/cli": "^2.84.0",
+    "@redocly/cli": "^2.87.0",
     "@types/aws-lambda": "^8.10.164",
     "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",
